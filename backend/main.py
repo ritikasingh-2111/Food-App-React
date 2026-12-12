@@ -6,6 +6,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from pymongo.errors import PyMongoError
+
 from auth import router as auth_router
 from cart import router as cart_router
 from database import restaurants_collection, client
@@ -24,14 +25,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+# Authentication and cart routers
 app.include_router(auth_router, prefix="/auth", tags=["auth"])
 app.include_router(cart_router, prefix="/cart", tags=["cart"])
 
+
+# CORS Configuration
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:1234",
         "http://127.0.0.1:1234",
+        "https://food-app-react-pied.vercel.app"
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -119,9 +125,14 @@ async def get_swiggy_restaurants(lat: float, lng: float):
 async def get_swiggy_menu(
     lat: float,
     lng: float,
-    restaurantId: str = Query(..., min_length=1, pattern="^[0-9]+$")
+    restaurantId: str = Query(
+        ...,
+        min_length=1,
+        pattern="^[0-9]+$"
+    )
 ):
     url = "https://www.swiggy.com/mapi/menu/pl"
+
     params = {
         "page-type": "REGULAR_MENU",
         "complete-menu": "true",
@@ -148,6 +159,7 @@ async def get_swiggy_menu(
                 f"{err.response.status_code}."
             ),
         ) from err
+
     except httpx.RequestError as err:
         raise HTTPException(
             status_code=502,
@@ -156,6 +168,7 @@ async def get_swiggy_menu(
 
     try:
         return response.json()
+
     except ValueError as err:
         raise HTTPException(
             status_code=502,
