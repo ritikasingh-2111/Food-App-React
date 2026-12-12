@@ -35,7 +35,7 @@ class UserClass extends React.Component {
                 <h4>
   Contact:{" "}
   <a href="https://mail.google.com/mail/?view=cm&fs=1&to=ritika@gmail.com">
-  ritikasingh.ritu21@gmail.com
+  ritikasingh21@gmail.com
 </a>
 </h4>
             </div>

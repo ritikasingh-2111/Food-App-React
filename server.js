@@ -27,27 +27,6 @@ app.get("/api/restaurants", async (req, res) => {
   }
 });
 
-app.get("/api/menu", async (req, res) => {
-  const { lat, lng, restaurantId } = req.query;
-
-  try {
-    // /mapi/ (mobile API) bypasses AWS WAF challenge that blocks /dapi/
-    const response = await axios.get(
-      `https://www.swiggy.com/mapi/menu/pl?page-type=REGULAR_MENU&complete-menu=true&lat=${lat}&lng=${lng}&restaurantId=${restaurantId}`,
-      {
-        headers: {
-          "User-Agent": "Mozilla/5.0",
-        },
-      }
-    );
-
-    res.json(response.data);
-  } catch (err) {
-    console.error("Menu fetch error:", err.message);
-    res.status(500).json({ error: err.message });
-  }
-});
-
 app.listen(PORT, () => {
   console.log(`Proxy server running at http://localhost:${PORT}`);
 });

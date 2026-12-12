@@ -9,6 +9,15 @@ import About from "./components/About";
 import Contact from "./components/Contact";
 import Error from "./components/Error";
 import RestaurantsMenu from "./components/RestaurantsMenu";
+import Cart from "./components/Cart";
+import { CartProvider } from "./utils/CartContext";
+import { AuthProvider } from "./utils/AuthContext";
+import {
+  LoginPage,
+  ProfilePage,
+  ProtectedRoute,
+  SignUpPage,
+} from "./components/AuthPages";
 
 
 const AppLayout = () => {
@@ -42,10 +51,32 @@ const appRouter = createBrowserRouter([
   {
     path:"/restaurant/:resId",
     element:<RestaurantsMenu/>,
+  },
+  {
+    path:"/cart",
+    element:<Cart/>,
+  },
+  {
+    path:"/login",
+    element:<LoginPage/>,
+  },
+  {
+    path:"/signup",
+    element:<SignUpPage/>,
+  },
+  {
+    path:"/profile",
+    element:<ProtectedRoute><ProfilePage/></ProtectedRoute>,
   }
 ],
 errorElement:<Error/>,
   },
 ]);
 const root = ReactDOM.createRoot(document.getElementById("root"));
-root.render(<RouterProvider router={appRouter}/>);
+root.render(
+  <AuthProvider>
+    <CartProvider>
+      <RouterProvider router={appRouter}/>
+    </CartProvider>
+  </AuthProvider>
+);

@@ -1,3 +1,7 @@
 node_modules
 .parcel-cache
 dist
+/backend/.env
+/backend/venv/
+/backend/__pycache__/
+

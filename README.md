@@ -28,6 +28,72 @@ A responsive Food Ordering App built using React, JavaScript, HTML, and CSS.
    npm start
    ```
 
+## Run the FastAPI backend
+
+The restaurant menu and authentication APIs are served by FastAPI. Start it in a second terminal:
+
+```powershell
+cd backend
+.\venv\Scripts\Activate.ps1
+python -m uvicorn main:app --reload --host 127.0.0.1 --port 8001
+```
+
+The menu proxy can run independently of MongoDB. Registration, login, and user profile endpoints require a reachable Atlas cluster and `MONGO_URI` in `backend/.env`. Add these auth settings to the existing `.env` (do not overwrite your MongoDB URI):
+
+```env
+JWT_SECRET=<generated-secret>
+JWT_ACCESS_TOKEN_EXPIRE_MINUTES=60
+AUTH_COOKIE_SECURE=false
+```
+
+Generate the secret with:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Set `AUTH_COOKIE_SECURE=true` when serving the frontend and API over HTTPS. The access token is stored in an HttpOnly cookie; it is not stored in browser localStorage.
+
+If the virtual environment has not been set up yet, create it and install the backend requirements first:
+
+```powershell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+The React app uses the FastAPI restaurant-list and menu endpoints. Guest cart contents persist in the browser; when a guest signs in, their cart is merged into that user's MongoDB cart. Signed-in carts are loaded from and saved to FastAPI.
+Open the frontend consistently using either `localhost` or `127.0.0.1`; the API uses the same hostname so the `SameSite=Lax` authentication cookie is sent during session restoration.
+
+### Authenticated cart API
+
+The backend also exposes cart endpoints for the signed-in user. They use the existing `smartbite_access_token` HttpOnly cookie; the client must send credentials. No `user_id` is accepted from the request:
+
+- `GET /cart` returns `{ "items": [] }` when the user has no cart.
+- `PUT /cart` replaces the complete cart using `{ "items": [...] }`.
+- `DELETE /cart` clears the user's items.
+- `DELETE /cart/items/{restaurant_id}/{item_id}` removes an item scoped to both IDs.
+
+Example `PUT /cart` body:
+
+```json
+{
+  "items": [
+    {
+      "id": "item_1",
+      "restaurantId": "restaurant_1",
+      "restaurantName": "Restaurant",
+      "name": "Paneer Pizza",
+      "price": 250,
+      "imageId": "image_id",
+      "quantity": 2
+    }
+  ]
+}
+```
+
+For a quick API check, log in through the app to establish its cookie, then call `GET`, `PUT`, or `DELETE` from a client that retains and sends cookies. Cart endpoints return `401` without a valid login.
+
 ## Author
 
 **Ritika Singh**
