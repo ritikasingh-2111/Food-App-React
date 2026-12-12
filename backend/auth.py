@@ -94,7 +94,7 @@ def _clear_auth_cookie(response: Response):
         path="/",
         httponly=True,
         secure=os.getenv("AUTH_COOKIE_SECURE", "").lower() == "true",
-        samesite="lax",
+        samesite="none",
     )
 
 
@@ -246,7 +246,7 @@ async def login(request: LoginRequest, response: Response):
         max_age=lifetime * 60,
         httponly=True,
         secure=_cookie_secure(),
-        samesite="lax",
+        samesite="none",
         path="/",
     )
     return _public_user(user)
