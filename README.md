@@ -38,9 +38,10 @@ cd backend
 python -m uvicorn main:app --reload --host 127.0.0.1 --port 8001
 ```
 
-The menu proxy can run independently of MongoDB. Registration, login, and user profile endpoints require a reachable Atlas cluster and `MONGO_URI` in `backend/.env`. Add these auth settings to the existing `.env` (do not overwrite your MongoDB URI):
+The backend uses PostgreSQL for authentication, restaurants, and signed-in carts. Set `DATABASE_URL` in `backend/.env` to the PostgreSQL connection URL from Render (use the internal URL for a Render-hosted backend and an external URL for local development). The application creates its tables at startup. Also set these authentication settings:
 
 ```env
+DATABASE_URL=postgresql+asyncpg://<database-user>:<url-encoded-password>@<host>:5432/<database>
 JWT_SECRET=<generated-secret>
 JWT_ACCESS_TOKEN_EXPIRE_MINUTES=60
 AUTH_COOKIE_SECURE=false
@@ -62,8 +63,8 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
-The React app uses the FastAPI restaurant-list and menu endpoints. Guest cart contents persist in the browser; when a guest signs in, their cart is merged into that user's MongoDB cart. Signed-in carts are loaded from and saved to FastAPI.
-Open the frontend consistently using either `localhost` or `127.0.0.1`; the API uses the same hostname so the `SameSite=Lax` authentication cookie is sent during session restoration.
+The React app uses the FastAPI restaurant-list and menu endpoints. Guest cart contents persist in the browser; when a guest signs in, their cart is merged into that user's PostgreSQL cart. Signed-in carts are loaded from and saved to FastAPI. For deployment, configure `DATABASE_URL`, `JWT_SECRET`, `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`, and `AUTH_COOKIE_SECURE=true` in the Render backend environment, then deploy the backend and frontend as usual. Keep database credentials out of frontend environment variables.
+Open the frontend consistently using either `localhost` or `127.0.0.1`; the API uses the same hostname during local development. Cross-site production authentication uses the `SameSite=None` HttpOnly cookie with `Secure` enabled.
 
 ### Authenticated cart API
 

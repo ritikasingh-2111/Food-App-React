@@ -2,14 +2,23 @@
 import httpx
 
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Query
+from uuid import uuid4
+
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from pymongo.errors import PyMongoError
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth import router as auth_router
 from cart import router as cart_router
-from database import restaurants_collection, client
+from database import (
+    Restaurant as RestaurantModel,
+    close_database,
+    get_db,
+    initialize_database,
+)
 
 
 class Restaurant(BaseModel):
@@ -20,8 +29,11 @@ class Restaurant(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
-    await client.close()
+    await initialize_database()
+    try:
+        yield
+    finally:
+        await close_database()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -55,41 +67,51 @@ def health():
     return {"status": "Backend is running"}
 
 
-# Add restaurant to MongoDB
 @app.post("/restaurants")
-async def add_restaurant(restaurant: Restaurant):
+async def add_restaurant(
+    restaurant: Restaurant,
+    session: AsyncSession = Depends(get_db),
+):
+    stored_restaurant = RestaurantModel(
+        id=uuid4(),
+        **restaurant.model_dump(),
+    )
     try:
-        result = await restaurants_collection.insert_one(
-            restaurant.model_dump()
-        )
-    except PyMongoError as err:
+        session.add(stored_restaurant)
+        await session.commit()
+    except SQLAlchemyError as err:
+        await session.rollback()
         raise HTTPException(
             status_code=503,
-            detail="MongoDB is unavailable; restaurant storage is temporarily unavailable.",
+            detail="PostgreSQL is unavailable; restaurant storage is temporarily unavailable.",
         ) from err
 
     return {
         "message": "Restaurant added successfully",
-        "id": str(result.inserted_id)
+        "id": str(stored_restaurant.id)
     }
 
 
-# Get restaurants from MongoDB
 @app.get("/restaurants")
-async def get_restaurants():
-    restaurants = []
-
+async def get_restaurants(session: AsyncSession = Depends(get_db)):
     try:
-        async for restaurant in restaurants_collection.find():
-            restaurant["_id"] = str(restaurant["_id"])
-            restaurants.append(restaurant)
-    except PyMongoError as err:
+        result = await session.scalars(select(RestaurantModel))
+        restaurants = result.all()
+    except SQLAlchemyError as err:
         raise HTTPException(
             status_code=503,
-            detail="MongoDB is unavailable; restaurant storage is temporarily unavailable.",
+            detail="PostgreSQL is unavailable; restaurant storage is temporarily unavailable.",
         ) from err
 
-    return restaurants
+    return [
+        {
+            "_id": str(restaurant.id),
+            "name": restaurant.name,
+            "cuisine": restaurant.cuisine,
+            "rating": restaurant.rating,
+        }
+        for restaurant in restaurants
+    ]
 
 
 # Get restaurants from Swiggy

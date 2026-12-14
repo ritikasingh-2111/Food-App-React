@@ -1,64 +1,45 @@
-import copy
 import os
-import re
 import unittest
-from types import SimpleNamespace
+from uuid import UUID
 from unittest.mock import patch
 
 import httpx
-from bson import ObjectId
 
 import auth
+from database import User, get_db
 from main import app
 
 
-class InMemoryUsersCollection:
+class FakeSession:
     def __init__(self):
-        self.documents = []
-        self.unique_email_index = False
+        self.users = []
+        self.pending = []
 
-    async def create_index(self, field, unique=False, sparse=False):
-        self.unique_email_index = unique and sparse and field == "email_normalized"
-        return "email_normalized_1"
-
-    async def find_one(self, query):
-        if "email_normalized" in query:
-            return next(
-                (
-                    copy.deepcopy(user)
-                    for user in self.documents
-                    if user.get("email_normalized") == query["email_normalized"]
-                ),
-                None,
-            )
-
-        if "email" in query:
-            expression = query["email"]["$regex"]
-            return next(
-                (
-                    copy.deepcopy(user)
-                    for user in self.documents
-                    if re.search(expression, user.get("email", ""), re.IGNORECASE)
-                ),
-                None,
-            )
-
-        if "_id" in query:
-            return next(
-                (
-                    copy.deepcopy(user)
-                    for user in self.documents
-                    if user["_id"] == query["_id"]
-                ),
-                None,
-            )
+    async def get(self, model, key):
+        if model is User:
+            return next((user for user in self.users if user.id == key), None)
         return None
 
-    async def insert_one(self, document):
-        stored_document = copy.deepcopy(document)
-        stored_document["_id"] = ObjectId()
-        self.documents.append(stored_document)
-        return SimpleNamespace(inserted_id=stored_document["_id"])
+    async def scalar(self, statement):
+        model = statement.column_descriptions[0]["entity"]
+        condition = statement.whereclause
+        field = condition.left.key
+        value = condition.right.value
+        records = self.users if model is User else []
+        return next(
+            (record for record in records if getattr(record, field) == value),
+            None,
+        )
+
+    def add(self, record):
+        self.pending.append(record)
+
+    async def commit(self):
+        self.users.extend(self.pending)
+        self.pending.clear()
+
+    async def rollback(self):
+        self.pending.clear()
 
 
 class AuthApiTests(unittest.IsolatedAsyncioTestCase):
@@ -72,9 +53,12 @@ class AuthApiTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.env_patch.start()
-        self.original_collection = auth.users_collection
-        self.users = InMemoryUsersCollection()
-        auth.users_collection = self.users
+        self.session = FakeSession()
+
+        async def override_get_db():
+            yield self.session
+
+        app.dependency_overrides[get_db] = override_get_db
         self.client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://testserver",
@@ -82,10 +66,10 @@ class AuthApiTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.client.aclose()
-        auth.users_collection = self.original_collection
+        app.dependency_overrides.pop(get_db, None)
         self.env_patch.stop()
 
-    async def test_register_login_profile_and_logout(self):
+    async def test_register_login_profile_duplicate_and_logout(self):
         registration = {
             "name": "SmartBite Test User",
             "email": "Test.User@example.com",
@@ -96,25 +80,17 @@ class AuthApiTests(unittest.IsolatedAsyncioTestCase):
         unauthenticated_profile = await self.client.get("/auth/me")
         self.assertEqual(unauthenticated_profile.status_code, 401)
 
-        self.client.cookies.set(auth.COOKIE_NAME, "invalid-token")
-        invalid_profile = await self.client.get("/auth/me")
-        self.assertEqual(invalid_profile.status_code, 401)
-        self.assertIn("max-age=0", invalid_profile.headers["set-cookie"].lower())
-
         response = await self.client.post("/auth/register", json=registration)
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(
-            set(response.json()),
-            {"id", "name", "email"},
-        )
-        stored_user = self.users.documents[0]
-        self.assertTrue(self.users.unique_email_index)
-        self.assertNotIn("password", stored_user)
-        self.assertNotEqual(stored_user["password_hash"], registration["password"])
+        self.assertEqual(set(response.json()), {"id", "name", "email"})
+        self.assertEqual(response.json()["email"], "test.user@example.com")
+        stored_user = self.session.users[0]
+        self.assertIsInstance(stored_user.id, UUID)
+        self.assertNotEqual(stored_user.password_hash, registration["password"])
         self.assertTrue(
             auth.PASSWORD_HASHER.verify(
                 registration["password"],
-                stored_user["password_hash"],
+                stored_user.password_hash,
             )
         )
 
@@ -140,6 +116,7 @@ class AuthApiTests(unittest.IsolatedAsyncioTestCase):
         cookie = login.headers["set-cookie"].lower()
         self.assertIn("httponly", cookie)
         self.assertIn("samesite=lax", cookie)
+        self.assertNotIn("; secure", cookie)
 
         profile = await self.client.get("/auth/me")
         self.assertEqual(profile.status_code, 200)
@@ -151,6 +128,12 @@ class AuthApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("max-age=0", logout.headers["set-cookie"].lower())
         profile_after_logout = await self.client.get("/auth/me")
         self.assertEqual(profile_after_logout.status_code, 401)
+
+    async def test_invalid_token_is_cleared(self):
+        self.client.cookies.set(auth.COOKIE_NAME, "invalid-token")
+        invalid_profile = await self.client.get("/auth/me")
+        self.assertEqual(invalid_profile.status_code, 401)
+        self.assertIn("max-age=0", invalid_profile.headers["set-cookie"].lower())
 
     async def test_production_login_cookie_is_secure(self):
         registration = {
@@ -171,7 +154,9 @@ class AuthApiTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(login.status_code, 200)
-        self.assertIn("; secure", login.headers["set-cookie"].lower())
+        cookie = login.headers["set-cookie"].lower()
+        self.assertIn("; secure", cookie)
+        self.assertIn("samesite=none", cookie)
 
 
 if __name__ == "__main__":

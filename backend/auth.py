@@ -1,17 +1,17 @@
 import os
-import re
 from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
 
 import jwt
-from bson import ObjectId
-from bson.errors import InvalidId
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
-from pymongo.errors import DuplicateKeyError, PyMongoError
 from pwdlib import PasswordHash
 from pwdlib.exceptions import UnknownHashError
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from database import users_collection
+from database import User, get_db
 
 
 router = APIRouter()
@@ -71,6 +71,10 @@ def _cookie_secure():
     return value == "true"
 
 
+def _cookie_samesite(secure: bool):
+    return "none" if secure else "lax"
+
+
 def _token_lifetime():
     value = os.getenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "60")
     try:
@@ -89,20 +93,21 @@ def _token_lifetime():
 
 
 def _clear_auth_cookie(response: Response):
+    secure = os.getenv("AUTH_COOKIE_SECURE", "").lower() == "true"
     response.delete_cookie(
         key=COOKIE_NAME,
         path="/",
         httponly=True,
-        secure=os.getenv("AUTH_COOKIE_SECURE", "").lower() == "true",
-        samesite="none",
+        secure=secure,
+        samesite=_cookie_samesite(secure),
     )
 
 
-def _public_user(user):
+def _public_user(user: User):
     return {
-        "id": str(user["_id"]),
-        "name": user["name"],
-        "email": user["email"],
+        "id": str(user.id),
+        "name": user.name,
+        "email": user.email,
     }
 
 
@@ -122,6 +127,7 @@ def _create_access_token(user_id, lifetime_minutes):
 async def _current_user(
     response: Response,
     token: str | None = Cookie(default=None, alias=COOKIE_NAME),
+    session: AsyncSession = Depends(get_db),
 ):
     if not token:
         return None
@@ -138,17 +144,17 @@ async def _current_user(
         return None
 
     try:
-        user_id = ObjectId(payload["sub"])
-    except (KeyError, InvalidId):
+        user_id = UUID(payload["sub"])
+    except (KeyError, TypeError, ValueError):
         _clear_auth_cookie(response)
         return None
 
     try:
-        user = await users_collection.find_one({"_id": user_id})
-    except PyMongoError as err:
+        user = await session.get(User, user_id)
+    except SQLAlchemyError as err:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MongoDB is unavailable; authentication is temporarily unavailable.",
+            detail="PostgreSQL is unavailable; authentication is temporarily unavailable.",
         ) from err
 
     if not user:
@@ -162,72 +168,66 @@ async def _current_user(
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED,
 )
-async def register(request: RegisterRequest):
+async def register(
+    request: RegisterRequest,
+    session: AsyncSession = Depends(get_db),
+):
     email = str(request.email).strip().lower()
 
     try:
-        await users_collection.create_index(
-            "email_normalized",
-            unique=True,
-            sparse=True,
+        existing_user = await session.scalar(
+            select(User).where(User.email == email)
         )
-        existing_user = await users_collection.find_one(
-            {"email_normalized": email}
-        )
-        if not existing_user:
-            existing_user = await users_collection.find_one(
-                {
-                    "email": {
-                        "$regex": f"^{re.escape(email)}$",
-                        "$options": "i",
-                    }
-                }
-            )
         if existing_user:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An account with this email already exists.",
             )
 
-        user = {
-            "name": request.name,
-            "email": email,
-            "email_normalized": email,
-            "password_hash": PASSWORD_HASHER.hash(request.password),
-            "created_at": datetime.now(timezone.utc),
-        }
-        result = await users_collection.insert_one(user)
-        user["_id"] = result.inserted_id
-    except DuplicateKeyError as err:
+        user = User(
+            id=uuid4(),
+            name=request.name,
+            email=email,
+            password_hash=PASSWORD_HASHER.hash(request.password),
+        )
+        session.add(user)
+        await session.commit()
+    except IntegrityError as err:
+        await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email already exists.",
         ) from err
-    except PyMongoError as err:
+    except SQLAlchemyError as err:
+        await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MongoDB is unavailable; registration is temporarily unavailable.",
+            detail="PostgreSQL is unavailable; registration is temporarily unavailable.",
         ) from err
 
     return _public_user(user)
 
 
 @router.post("/login", response_model=UserResponse)
-async def login(request: LoginRequest, response: Response):
+async def login(
+    request: LoginRequest,
+    response: Response,
+    session: AsyncSession = Depends(get_db),
+):
     email = str(request.email).strip().lower()
 
     try:
-        user = await users_collection.find_one({"email_normalized": email})
-    except PyMongoError as err:
+        user = await session.scalar(select(User).where(User.email == email))
+    except SQLAlchemyError as err:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MongoDB is unavailable; authentication is temporarily unavailable.",
+            detail="PostgreSQL is unavailable; authentication is temporarily unavailable.",
         ) from err
 
     try:
         password_matches = bool(user) and PASSWORD_HASHER.verify(
             request.password,
-            user.get("password_hash", ""),
+            user.password_hash,
         )
     except UnknownHashError:
         password_matches = False
@@ -239,14 +239,15 @@ async def login(request: LoginRequest, response: Response):
         )
 
     lifetime = _token_lifetime()
-    access_token = _create_access_token(user["_id"], lifetime)
+    access_token = _create_access_token(user.id, lifetime)
+    secure = _cookie_secure()
     response.set_cookie(
         key=COOKIE_NAME,
         value=access_token,
         max_age=lifetime * 60,
         httponly=True,
-        secure=_cookie_secure(),
-        samesite="none",
+        secure=secure,
+        samesite=_cookie_samesite(secure),
         path="/",
     )
     return _public_user(user)

@@ -1,11 +1,15 @@
 from typing import Annotated
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
-from pymongo.errors import PyMongoError
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from auth import _current_user
-from database import carts_collection
+from database import Cart, CartItem as CartItemModel, User, get_db
 
 
 router = APIRouter()
@@ -36,7 +40,9 @@ class CartResponse(BaseModel):
     items: list[CartItem]
 
 
-async def _authenticated_user(user=Depends(_current_user)):
+async def _authenticated_user(
+    user: User | None = Depends(_current_user),
+):
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -45,68 +51,97 @@ async def _authenticated_user(user=Depends(_current_user)):
     return user
 
 
-async def _ensure_cart_index():
-    try:
-        await carts_collection.create_index("user_id", unique=True)
-    except PyMongoError as err:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MongoDB is unavailable; cart storage is temporarily unavailable.",
-        ) from err
+async def _get_cart(session: AsyncSession, user_id):
+    return await session.scalar(
+        select(Cart)
+        .options(selectinload(Cart.items))
+        .where(Cart.user_id == user_id)
+    )
 
 
-def _items_from_document(cart):
-    if not cart:
-        return []
-    return cart.get("items", [])
+def _serialize_item(item: CartItemModel):
+    return {
+        "id": item.item_id,
+        "restaurantId": item.restaurant_id,
+        "restaurantName": item.restaurant_name,
+        "name": item.name,
+        "price": item.price,
+        "imageId": item.image_id,
+        "quantity": item.quantity,
+    }
+
+
+def _item_model(item: CartItem, position: int):
+    return CartItemModel(
+        id=uuid4(),
+        item_id=item.id,
+        restaurant_id=item.restaurantId,
+        restaurant_name=item.restaurantName,
+        name=item.name,
+        price=item.price,
+        image_id=item.imageId,
+        quantity=item.quantity,
+        position=position,
+    )
 
 
 @router.get("", response_model=CartResponse)
-async def get_cart(user=Depends(_authenticated_user)):
-    await _ensure_cart_index()
+async def get_cart(
+    user=Depends(_authenticated_user),
+    session: AsyncSession = Depends(get_db),
+):
     try:
-        cart = await carts_collection.find_one({"user_id": user["_id"]})
-    except PyMongoError as err:
+        cart = await _get_cart(session, user.id)
+    except SQLAlchemyError as err:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MongoDB is unavailable; cart storage is temporarily unavailable.",
+            detail="PostgreSQL is unavailable; cart storage is temporarily unavailable.",
         ) from err
-    return {"items": _items_from_document(cart)}
+    return {"items": [_serialize_item(item) for item in cart.items] if cart else []}
 
 
 @router.put("", response_model=CartResponse)
-async def replace_cart(request: CartUpdate, user=Depends(_authenticated_user)):
-    await _ensure_cart_index()
-    items = [item.model_dump() for item in request.items]
+async def replace_cart(
+    request: CartUpdate,
+    user=Depends(_authenticated_user),
+    session: AsyncSession = Depends(get_db),
+):
     try:
-        await carts_collection.update_one(
-            {"user_id": user["_id"]},
-            {
-                "$set": {"items": items},
-                "$setOnInsert": {"user_id": user["_id"]},
-            },
-            upsert=True,
-        )
-    except PyMongoError as err:
+        cart = await _get_cart(session, user.id)
+        if cart is None:
+            cart = Cart(id=uuid4(), user_id=user.id)
+            session.add(cart)
+
+        cart.items = [
+            _item_model(item, position)
+            for position, item in enumerate(request.items)
+        ]
+        await session.commit()
+    except SQLAlchemyError as err:
+        await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MongoDB is unavailable; cart storage is temporarily unavailable.",
+            detail="PostgreSQL is unavailable; cart storage is temporarily unavailable.",
         ) from err
-    return {"items": items}
+
+    return {"items": [item.model_dump() for item in request.items]}
 
 
 @router.delete("", response_model=CartResponse)
-async def clear_cart(user=Depends(_authenticated_user)):
-    await _ensure_cart_index()
+async def clear_cart(
+    user=Depends(_authenticated_user),
+    session: AsyncSession = Depends(get_db),
+):
     try:
-        await carts_collection.update_one(
-            {"user_id": user["_id"]},
-            {"$set": {"items": []}},
-        )
-    except PyMongoError as err:
+        cart = await _get_cart(session, user.id)
+        if cart is not None:
+            cart.items = []
+            await session.commit()
+    except SQLAlchemyError as err:
+        await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MongoDB is unavailable; cart storage is temporarily unavailable.",
+            detail="PostgreSQL is unavailable; cart storage is temporarily unavailable.",
         ) from err
     return {"items": []}
 
@@ -119,24 +154,26 @@ async def remove_cart_item(
     restaurant_id: str,
     item_id: str,
     user=Depends(_authenticated_user),
+    session: AsyncSession = Depends(get_db),
 ):
-    await _ensure_cart_index()
     try:
-        await carts_collection.update_one(
-            {"user_id": user["_id"]},
-            {
-                "$pull": {
-                    "items": {
-                        "restaurantId": restaurant_id,
-                        "id": item_id,
-                    }
-                }
-            },
-        )
-        cart = await carts_collection.find_one({"user_id": user["_id"]})
-    except PyMongoError as err:
+        cart = await _get_cart(session, user.id)
+        if cart is None:
+            return {"items": []}
+
+        cart.items = [
+            item
+            for item in cart.items
+            if not (
+                item.restaurant_id == restaurant_id
+                and item.item_id == item_id
+            )
+        ]
+        await session.commit()
+    except SQLAlchemyError as err:
+        await session.rollback()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="MongoDB is unavailable; cart storage is temporarily unavailable.",
+            detail="PostgreSQL is unavailable; cart storage is temporarily unavailable.",
         ) from err
-    return {"items": _items_from_document(cart)}
+    return {"items": [_serialize_item(item) for item in cart.items]}

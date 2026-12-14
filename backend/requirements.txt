@@ -1,8 +1,9 @@
 fastapi
 uvicorn
-pymongo[srv]
 python-dotenv
 httpx
 email-validator
 pwdlib[argon2]
 PyJWT
+SQLAlchemy[asyncio]
+asyncpg
